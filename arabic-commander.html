@@ -1,0 +1,304 @@
+<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>المنفّذ العربي</title>
+<meta name="claude:search" content="تطبيق يحوّل الأوامر العربية المركّبة، صوتاً أو كتابةً، إلى خطوات واضحة ومخرج JSON وروابط تنفيذ. Arabic voice command parser.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;600;700&display=swap">
+<style>
+:root{--bg:#0c1c21;--card:#142a31;--ink:#e6f1f2;--mute:#94adb4;--line:#274750;--ac:#4fd1bd;--on:#06201c;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.7 'IBM Plex Sans Arabic',Tahoma,sans-serif}
+main{max-width:34rem;margin:auto;padding:1rem}
+h1{font-size:1.4rem;margin:0;text-align:center}
+h2{font-size:1.05rem}
+p{color:var(--mute);margin:.3rem 0;text-align:center}
+button,.go{font:inherit;cursor:pointer;border:1px solid var(--line);background:var(--card);color:var(--ink);border-radius:10px;padding:.5rem .9rem;text-decoration:none;display:inline-block}
+.main{background:var(--ac);color:var(--on);border-color:var(--ac);font-weight:700}
+#state{font-size:clamp(1.8rem,9vw,3rem);font-weight:700;text-align:center;border:4px solid var(--line);border-radius:16px;padding:1.5rem .5rem;margin:1rem 0 .3rem}
+[data-state=idle] #state{border-color:var(--ac)}
+[data-state=command] #state{background:#ffd166;color:#1c1500;border-color:#ffd166}
+[data-state=exec] #state{background:#7cc4ff;color:#04182a}
+[data-state=done] #state{background:var(--ac);color:var(--on)}
+[data-state=fail] #state{background:#ff8a80;color:#2a0502}
+#stop{width:100%;background:#c62828;color:#fff;font-weight:700;font-size:1.2rem;margin:.5rem 0}
+input:not([type=checkbox]),select{font:inherit;width:100%;margin:.3rem 0;background:var(--card);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:.4rem}
+details{margin:.6rem 0}
+textarea{width:100%;font:inherit;padding:.8rem;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink)}
+.tests{display:grid;gap:.4rem}.tests button{text-align:right;font-size:.9rem}
+li{background:var(--card);border-radius:10px;padding:.6rem .8rem;margin:.5rem 0;overflow-wrap:anywhere;white-space:pre-wrap}
+ol{padding:0;list-style-position:inside}
+li .go{display:table;margin-top:.4rem}
+pre{direction:ltr;text-align:left;overflow-x:auto;background:var(--card);padding:.8rem;border-radius:10px;font-size:.8rem}
+#toast{position:fixed;inset-inline:1rem;bottom:0;margin-bottom:calc(1rem + env(safe-area-inset-bottom,0px));background:var(--ink);color:var(--bg);padding:.7rem;border-radius:10px;text-align:center}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<main>
+<h1>المنفّذ العربي</h1>
+<div id="state" role="status"></div>
+<p id="note"></p><p id="stats"></p>
+<button id="stop">إيقاف الكل</button>
+<label><input type="checkbox" id="mute"> كتم الصوت</label>
+<details><summary>المنفّذ عن بُعد</summary>
+<select id="mode" aria-label="طريقة الربط"><option value="sim">محاكاة (بدون سيرفر)</option><option value="ws">WebSocket</option><option value="hook">Webhook</option></select>
+<input id="url" dir="ltr" aria-label="عنوان المنفّذ" value="ws://localhost:8765">
+<p>يرسل JSON وينتظر الرد {"ok":true}</p>
+</details>
+<textarea id="cmd" rows="3" aria-label="الأمر" placeholder="افتح يوتيوب وابحث عن…"></textarea>
+<div class="tests" id="tests"></div>
+<section id="out" hidden>
+<h2>الخطوات المستخرجة</h2>
+<ol id="steps"></ol>
+<button id="show">إظهار JSON</button> <button id="copy">نسخ JSON</button>
+<pre id="json" hidden></pre>
+</section>
+</main>
+<div id="toast" role="status" hidden></div>
+<script>
+const $=id=>document.getElementById(id);
+
+/* ===== المحلل ===== */
+// نسخة مطبّعة للمطابقة فقط، مع خريطة ترجع كل حرف إلى موضعه في الأصل
+function normalize(raw){
+  let t='';const map=[];
+  for(let i=0;i<raw.length;i++){
+    let c=raw[i];
+    if(/[\u064B-\u065F\u0670\u0640\u200E\u200F]/.test(c))continue;
+    c=c.replace(/[أإآٱ]/,'ا').replace('ة','ه').replace('ى','ي')
+       .replace(/[٠-٩]/,d=>d.charCodeAt(0)-1632).replace(/[A-Z]/,x=>x.toLowerCase()).replace('\n',' ');
+    t+=c;map.push(i);
+  }
+  map.push(raw.length);
+  return{t,map};
+}
+const VERB='(?:افتح|شغل|ابحث|دور|اكتب|اتصل|كلم|ارسل|ابعث)';
+// لا نقسم إلا إذا جاء بعد الرابط فعل أمر، حتى تبقى "و" داخل النص سليمة
+const SEP=new RegExp('[\\s،,.]+(?:(?:و\\s*)?(?:ثم|بعدها|بعدين|بعد ذلك)\\s+و?|و\\s*)(?='+VERB+'(?:\\s|$))','g');
+const SITE='(يوتيوب|youtube|جوجل|قوقل|غوغل|google)';
+const R={
+  wa:/^(?:ارسل|ابعث|افتح)\s+(?:رساله\s+)?(?:(?:علي|عبر)\s+)?(?:واتساب|واتس اب|واتس)\s*(?:الي|علي|ل)?\s*(\+?\d[\d\s-]{6,})$/,
+  call:/^(?:اتصل|كلم)\s*(?:(?:علي|ب|مع)\s*)?(?:(?:الرقم|رقم)\s+)?(\+?\d[\d\s-]{2,})$/,
+  open:/^(?:افتح|شغل)\s+(?:لي\s+)?(?:(?:تطبيق|برنامج|موقع)\s+)?(يوتيوب|youtube|جوجل|قوقل|غوغل|google|واتساب|واتس اب|الملاحظات|ملاحظات|المذكرات)$/,
+  search:new RegExp('^(?:ابحث|دور)(?:\\s+لي)?(?:\\s+(?:في|علي)\\s+'+SITE+')?\\s+(?:(?:عن|علي)\\s+)?'),
+  type:/^اكتب(?:\s+فيها)?(?:\s+|\s*:\s*)/
+};
+const siteKey=s=>/يوتيوب|youtube/.test(s)?'youtube':/واتس/.test(s)?'whatsapp':/ملاحظات|مذكرات/.test(s)?'notes':'google';
+const HOME={youtube:'https://www.youtube.com',google:'https://www.google.com',whatsapp:'https://wa.me/'};
+const searchURL=(s,q)=>(s==='youtube'?'https://www.youtube.com/results?search_query=':'https://www.google.com/search?q=')+encodeURIComponent(q);
+const intl=n=>{n=n.replace(/[^\d+]/g,'').replace(/^\+|^00/,'');return /^05\d{8}$/.test(n)?'966'+n.slice(1):n};
+const waURL=(n,x)=>'https://wa.me/'+intl(n)+(x?'?text='+encodeURIComponent(x):'');
+
+function parse(raw){
+  const{t,map}=normalize(raw);
+  // ما بين علامتي التنصيص لا يُقسَّم
+  const masked=t.replace(/"[^"]*"|“[^”]*”|«[^»]*»/g,m=>'x'.repeat(m.length));
+  const parts=[];let from=0;
+  for(const m of masked.matchAll(SEP)){parts.push([from,m.index]);from=m.index+m[0].length}
+  parts.push([from,t.length]);
+  const steps=[];let site=null;
+  for(let[a,b]of parts){
+    while(a<b&&/\s/.test(t[a]))a++;
+    while(b>a&&/\s/.test(t[b-1]))b--;
+    if(a===b)continue;
+    const s=t.slice(a,b),head=s.replace(/[.،!؟]+$/,'');
+    const rest=n=>raw.slice(map[a+n],map[b]).trim().replace(/^(?:"([\s\S]*)"|“([\s\S]*)”|«([\s\S]*)»)$/,'$1$2$3');
+    let m;
+    if(m=head.match(R.wa)){const n=m[1].replace(/[\s-]/g,'');steps.push({action:'whatsapp_message',number:n,text:'',deep_link:waURL(n,'')});site='whatsapp'}
+    else if(m=head.match(R.call)){const n=m[1].replace(/[\s-]/g,'');steps.push({action:'call',number:n,deep_link:'tel:'+n})}
+    else if(m=head.match(R.open)){site=siteKey(m[1]);steps.push(site==='notes'?{action:'open_notes',app:'notes'}:{action:'open_app',app:site,deep_link:HOME[site]})}
+    else if(m=s.match(R.search)){
+      let q=rest(m[0].length),where=m[1];
+      const tail=!where&&q.match(/\s+(?:في|على)\s+(يوتيوب|جوجل|قوقل|غوغل)$/);
+      if(tail){where=tail[1];q=q.slice(0,tail.index)}
+      const k=where?siteKey(where):site==='youtube'?'youtube':'google';
+      const last=steps[steps.length-1];
+      if(last&&last.action==='open_app'&&last.app===k)steps.pop();
+      steps.push({action:k+'_search',query:q,deep_link:searchURL(k,q)});site=k;
+    }
+    else if(m=s.match(R.type)){
+      const x=rest(m[0].length),last=steps[steps.length-1];
+      if(last&&last.action==='whatsapp_message'&&!last.text){last.text=x;last.deep_link=waURL(last.number,x)}
+      else steps.push({action:'type_text',text:x});
+    }
+    else steps.push({action:'unknown',text:raw.slice(map[a],map[b])});
+  }
+  return{raw_command:raw,steps:steps.map((s,i)=>({id:i+1,...s}))};
+}
+
+/* ===== الواجهة ===== */
+let result,timer;
+function toast(msg){const e=$('toast');e.textContent=msg;e.hidden=false;clearTimeout(timer);timer=setTimeout(()=>e.hidden=true,3500)}
+async function copy(text,msg){
+  try{await navigator.clipboard.writeText(text)}
+  catch{
+    const a=document.createElement('textarea');a.value=text;document.body.append(a);a.select();
+    const ok=document.execCommand('copy');a.remove();
+    if(!ok)return toast('تعذّر النسخ التلقائي، استخدم زر النسخ');
+  }
+  toast(msg);
+}
+const LABEL={youtube_search:s=>'البحث في يوتيوب عن: '+s.query,google_search:s=>'البحث في جوجل عن: '+s.query,
+  open_app:s=>'فتح '+{youtube:'يوتيوب',google:'جوجل',whatsapp:'واتساب'}[s.app],open_notes:()=>'فتح الملاحظات',
+  type_text:s=>'كتابة: '+s.text,call:s=>'الاتصال بالرقم '+s.number,whatsapp_message:s=>'واتساب إلى '+s.number+(s.text?': '+s.text:''),
+  unknown:s=>'لم أفهم: '+s.text};
+function render(){
+  $('steps').replaceChildren(...result.steps.map(s=>{
+    const li=document.createElement('li');li.textContent=LABEL[s.action](s);
+    if(s.deep_link){const a=document.createElement('a');a.className='go main';a.href=s.deep_link;a.target='_blank';a.rel='noopener';a.textContent='تنفيذ';li.append(a)}
+    if(s.action==='type_text'){const b=document.createElement('button');b.className='go';b.textContent='نسخ النص';b.onclick=()=>copy(s.text,'نُسخ النص');li.append(b)}
+    return li;
+  }));
+  $('json').textContent=JSON.stringify(result,null,2);
+  $('out').hidden=false;
+}
+$('show').onclick=()=>{$('json').hidden=!$('json').hidden;$('show').textContent=$('json').hidden?'إظهار JSON':'إخفاء JSON'};
+$('copy').onclick=()=>copy(JSON.stringify(result,null,2),'نُسخ JSON');
+
+/* ===== الحالة والصوت ===== */
+const STATES={off:'متوقف',idle:'أنتظر «أهلاً إيمو»',command:'أستمع للأمر',exec:'أنفّذ',done:'تم OK',fail:'لم يكتمل'};
+let state='off',wanted=false,rec=null,buffer='',interim='',silence,tick,restart,left=0,count=0,restarts=0,backoff=300,audio,job=0,speaking=false;
+function setState(s,note=''){
+  state=s;document.body.dataset.state=s;$('state').textContent=STATES[s];$('note').textContent=note;
+}
+function stats(){$('stats').textContent='الأوامر: '+count+' | إعادة تشغيل الميكروفون: '+restarts}
+function beep(){
+  navigator.vibrate?.(120);
+  if(!audio||$('mute').checked)return;
+  const o=audio.createOscillator(),g=audio.createGain();
+  o.frequency.value=880;g.gain.value=.2;o.connect(g).connect(audio.destination);o.start();o.stop(audio.currentTime+.18);
+}
+function say(text,after){
+  const token=job;let done=false;speaking=true;rec?.abort();
+  const end=()=>{if(done||token!==job)return;done=true;speaking=false;after();listen()};
+  if($('mute').checked||!window.speechSynthesis)return setTimeout(end,900);
+  const u=new SpeechSynthesisUtterance(text);u.lang=/^[a-z]/i.test(text)?'en-US':'ar-SA';u.onend=u.onerror=end;
+  speechSynthesis.cancel();speechSynthesis.speak(u);setTimeout(end,3500);
+}
+
+/* ===== التنفيذ والمنفّذ البعيد ===== */
+let ws,ack;
+function send(json){
+  const url=$('url').value.trim(),mode=$('mode').value;
+  if(mode==='hook'){
+    const c=new AbortController();setTimeout(()=>c.abort(),10000);
+    return fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:json,signal:c.signal})
+      .then(async r=>r.ok&&(await r.json().catch(()=>({}))).ok!==false).catch(()=>false);
+  }
+  return new Promise(res=>{
+    let t;const finish=v=>{clearTimeout(t);ack=null;res(v)};
+    t=setTimeout(()=>finish(false),10000);ack=finish;
+    try{
+      if(!ws||ws.url!==new URL(url).href||ws.readyState>1){
+        ws?.close();ws=new WebSocket(url);
+        ws.onmessage=e=>{try{const d=JSON.parse(e.data);if(typeof d.ok==='boolean')ack?.(d.ok)}catch{}};
+        ws.onerror=()=>ack?.(false);
+      }
+      if(ws.readyState===1)ws.send(json);else ws.addEventListener('open',()=>ws.send(json),{once:true});
+    }catch{finish(false)}
+  });
+}
+async function run(raw){
+  if(!raw.trim()||state==='exec')return;
+  clearTimeout(silence);clearInterval(tick);
+  const token=++job;speaking=false;buffer=interim='';
+  setState('exec');rec?.abort();
+  result=parse(raw);$('cmd').value=raw;render();count++;stats();
+  const unknown=result.steps.some(s=>s.action==='unknown')||!result.steps.length;
+  let ok=!unknown,note='',fail='لم أفهم الأمر';
+  if(ok){
+    const json=JSON.stringify(result);
+    window.AndroidExecutor?.execute(json);
+    if($('mode').value==='sim'){
+      let blocked=0;
+      result.steps.forEach((s,i)=>{
+        if(!s.deep_link)return;
+        const w=window.open(s.deep_link,'_blank');
+        if(w)w.opener=null;else{blocked++;$('steps').children[i].append(' (حجبه المتصفح)')}
+      });
+      const typed=result.steps.find(s=>s.action==='type_text');
+      if(typed)copy(typed.text,'نُسخ النص');
+      if(blocked){ok=false;fail='المتصفح حجب الفتح';note='اسمح بالنوافذ المنبثقة أو اضغط «تنفيذ»'}
+      else note='وضع المحاكاة: الخطوات داخل التطبيقات لم تُنفَّذ فعلياً';
+    }else{
+      ok=await send(json);
+      if(token!==job)return;
+      if(!ok){fail='لم يصل تأكيد من المنفذ';note=fail}
+    }
+  }else note=fail;
+  setState(ok?'done':'fail',note);
+  say(ok?'OK':fail,()=>setState(wanted?'idle':'off',note));
+}
+
+/* ===== الاستماع المستمر ===== */
+const WAKE=/(?:اهلا|اهلن|اهلين|هلا)[\s،,]*(?:يا\s*)?(?:ايمو|اييمو|يمو|emo)[\s،,.!؟]*/;
+function afterWake(x){
+  const{t,map}=normalize(x),m=t.match(WAKE);
+  return m?x.slice(map[m.index+m[0].length]):null;
+}
+function wake(){
+  buffer=interim='';beep();setState('command');$('cmd').value='';
+  left=8;clearInterval(tick);
+  tick=setInterval(()=>{if(--left<=0){clearInterval(tick);if(!(buffer+interim).trim())setState('idle','لم أسمع أمراً')}else if(!(buffer+interim).trim())$('note').textContent='تكلّم خلال '+left+' ث'},1000);
+}
+function heard(e){
+  if(speaking||state==='exec')return;
+  interim='';
+  for(let i=e.resultIndex;i<e.results.length;i++){
+    const r=e.results[i],x=r[0].transcript,rest=afterWake(x);
+    if(state==='idle'&&rest!==null)wake();
+    if(state!=='command')continue;
+    const piece=(rest??x).trim();
+    if(r.isFinal)buffer=(buffer+' '+piece).trim();else interim+=' '+piece;
+  }
+  const full=(buffer+' '+interim).trim();
+  if(state==='command'&&full){
+    $('cmd').value=full;clearTimeout(silence);
+    silence=setTimeout(()=>run(full),2500); // صمت 2.5 ثانية ينهي الأمر
+  }
+}
+const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+function listen(){
+  clearTimeout(restart);
+  if(!wanted||rec||speaking||state==='exec')return;
+  const r=new SR();r.lang='ar-SA';r.continuous=true;r.interimResults=true;
+  r.onresult=e=>{backoff=300;heard(e)};
+  r.onerror=e=>{
+    if(/not-allowed|service-not|audio-capture/.test(e.error)){wanted=false;setState('off','الميكروفون محظور أو غير متاح');$('stop').textContent='تشغيل الاستماع'}
+    else if(e.error==='network'){backoff=Math.min(backoff*2,8000);$('note').textContent='خطأ شبكة، أعيد المحاولة'}
+  };
+  r.onend=()=>{if(rec===r)rec=null;if(wanted){restarts++;stats();restart=setTimeout(listen,backoff)}};
+  try{r.start();rec=r}catch{restart=setTimeout(listen,1000)}
+}
+function start(){
+  if(!SR)return setState('off','متصفحك لا يدعم التعرف على الصوت');
+  wanted=true;$('stop').textContent='إيقاف الكل';setState('idle');listen();
+}
+function stopAll(){
+  wanted=false;job++;speaking=false;ack?.(false);ws?.close();
+  clearTimeout(silence);clearTimeout(restart);clearInterval(tick);
+  rec?.abort();rec=null;window.speechSynthesis?.cancel();
+  buffer=interim='';setState('off');$('stop').textContent='تشغيل الاستماع';
+}
+$('stop').onclick=()=>wanted?stopAll():start();
+// المتصفح قد يشترط لمسة واحدة لفتح الصوت والميكروفون
+addEventListener('pointerdown',e=>{
+  audio??=new (window.AudioContext||window.webkitAudioContext)();audio.resume();
+  if(!wanted&&state==='off'&&!e.target.closest('button,input,select,textarea,summary,a'))start();
+});
+$('cmd').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();run($('cmd').value)}};
+['افتح يوتيوب وابحث عن مشاريع روبوتات','افتح الملاحظات واكتب أهلاً بالجميع','افتح جوجل وابحث عن أخبار التقنية ثم اتصل على 0500000000','ارسل واتساب إلى 0500000000 واكتب السلام عليكم ورحمة الله'].forEach(c=>{
+  const b=document.createElement('button');b.textContent=c;b.onclick=()=>run(c);$('tests').append(b);
+});
+for(const id of ['mode','url']){
+  try{const v=localStorage.getItem(id);if(v)$(id).value=v}catch{}
+  $(id).onchange=()=>{try{localStorage.setItem(id,$(id).value)}catch{}};
+}
+setState('off','المس الشاشة مرة واحدة إن لم يبدأ الاستماع');stats();
+start();
+</script>
+</body>
+</html>
