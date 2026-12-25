@@ -78,15 +78,15 @@ function normalize(raw){
 const VERB='(?:افتح|شغل|ابحث|دور|اكتب|اتصل|كلم|ارسل|ابعث)';
 // لا نقسم إلا إذا جاء بعد الرابط فعل أمر، حتى تبقى "و" داخل النص سليمة
 const SEP=new RegExp('[\\s،,.]+(?:(?:و\\s*)?(?:ثم|بعدها|بعدين|بعد ذلك)\\s+و?|و\\s*)(?='+VERB+'(?:\\s|$))','g');
-const SITE='(يوتيوب|youtube|جوجل|قوقل|غوغل|google)';
+const SITE='(?:ال)?(يوتيوب|يوتوب|youtube|جوجل|قوقل|غوغل|google)';
 const R={
   wa:/^(?:ارسل|ابعث|افتح)\s+(?:رساله\s+)?(?:(?:علي|عبر)\s+)?(?:واتساب|واتس اب|واتس)\s*(?:الي|علي|ل)?\s*(\+?\d[\d\s-]{6,})$/,
   call:/^(?:اتصل|كلم)\s*(?:(?:علي|ب|مع)\s*)?(?:(?:الرقم|رقم)\s+)?(\+?\d[\d\s-]{2,})$/,
-  open:/^(?:افتح|شغل)\s+(?:لي\s+)?(?:(?:تطبيق|برنامج|موقع)\s+)?(يوتيوب|youtube|جوجل|قوقل|غوغل|google|واتساب|واتس اب|الملاحظات|ملاحظات|المذكرات)$/,
+  open:/^(?:افتح|شغل)\s+(?:لي\s+)?(?:(?:تطبيق|برنامج|موقع)\s+)?(?:ال)?(يوتيوب|يوتوب|youtube|جوجل|قوقل|غوغل|google|واتساب|واتس اب|الملاحظات|ملاحظات|المذكرات)$/,
   search:new RegExp('^(?:ابحث|دور)(?:\\s+لي)?(?:\\s+(?:في|علي)\\s+'+SITE+')?\\s+(?:(?:عن|علي)\\s+)?'),
   type:/^اكتب(?:\s+فيها)?(?:\s+|\s*:\s*)/
 };
-const siteKey=s=>/يوتيوب|youtube/.test(s)?'youtube':/واتس/.test(s)?'whatsapp':/ملاحظات|مذكرات/.test(s)?'notes':'google';
+const siteKey=s=>/يوتيوب|يوتوب|youtube/.test(s)?'youtube':/واتس/.test(s)?'whatsapp':/ملاحظات|مذكرات/.test(s)?'notes':'google';
 const HOME={youtube:'https://www.youtube.com',google:'https://www.google.com',whatsapp:'https://wa.me/'};
 const searchURL=(s,q)=>(s==='youtube'?'https://www.youtube.com/results?search_query=':'https://www.google.com/search?q=')+encodeURIComponent(q);
 const intl=n=>{n=n.replace(/[^\d+]/g,'').replace(/^\+|^00/,'');return /^05\d{8}$/.test(n)?'966'+n.slice(1):n};
@@ -244,6 +244,8 @@ function wake(){
   left=8;clearInterval(tick);
   tick=setInterval(()=>{if(--left<=0){clearInterval(tick);if(!(buffer+interim).trim())setState('idle','لم أسمع أمراً')}else if(!(buffer+interim).trim())$('note').textContent='تكلّم خلال '+left+' ث'},1000);
 }
+// أندرويد قد يعيد الكلام نفسه في نتائج متتالية، فندمج دون تكرار
+const merge=(a,b)=>!a?b:!b?a:b.startsWith(a)?b:a.endsWith(b)?a:a+' '+b;
 function heard(e){
   if(speaking||state==='exec')return;
   interim='';
@@ -254,9 +256,9 @@ function heard(e){
     if(state!=='command')continue;
     const piece=(rest??x).trim();
     if(r.isFinal&&rest!==null&&!piece&&!buffer){say('جاهز',()=>{setState('command','قل أمرك الآن');left=8});return}
-    if(r.isFinal)buffer=(buffer+' '+piece).trim();else interim+=' '+piece;
+    if(r.isFinal)buffer=merge(buffer,piece);else interim=merge(interim.trim(),piece);
   }
-  const full=(buffer+' '+interim).trim();
+  const full=merge(buffer,interim.trim()).replace(/^(افتح|شغل|ابحث|اكتب|اتصل|ارسل)(?:\s+\1)+(?=\s|$)/,'$1');
   if(state==='command'&&full){
     $('cmd').value=full;clearTimeout(silence);
     silence=setTimeout(()=>run(full),2500); // صمت 2.5 ثانية ينهي الأمر
